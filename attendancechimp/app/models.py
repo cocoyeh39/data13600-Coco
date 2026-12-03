@@ -153,3 +153,43 @@ def getUploadsForCourse(course):
             valid.append(upload)
     return valid    
 
+def decodeQR(image):
+    """
+    Return the text encoded in an image's QR code, or None.
+
+    image is an open image file, such as request.FILES['imageUpload'] or
+    open(path, 'rb'). Returns the decoded text as a string, or None if the
+    image has no readable QR code or the file is not an image. It never
+    raises. If the first attempt fails, it retries with a higher-contrast
+    and an enlarged copy, which helps with medium and poor quality images.
+    The file position is reset afterwards so the file can still be saved.
+    """
+    try:
+        from PIL import Image, ImageOps
+        from pyzbar.pyzbar import decode, ZBarSymbol
+    except Exception:
+        logger.error('Pillow or pyzbar is not installed or zbar is missing')
+        return None
+
+    try:
+        if hasattr(image, 'seek'):
+            image.seek(0)
+        with Image.open(image) as img:
+            img.load()
+            gray = img.convert('L')
+            attempts = [img, ImageOps.autocontrast(gray),
+                        gray.resize((gray.width * 2, gray.height * 2))]
+            for candidate in attempts:
+                codes = decode(candidate, symbols=[ZBarSymbol.QRCODE])
+                if codes:
+                    return codes[0].data.decode('utf-8')
+    except Exception:
+        return None
+    finally:
+        try:
+            image.seek(0)
+        except Exception:
+            pass
+    return None
+
+

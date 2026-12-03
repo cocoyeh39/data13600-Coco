@@ -16,10 +16,11 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import json
 import io
+import string
 
 from .models import (InstructorProfile, StudentProfile, Course, Lecture,
                      QRCodeUpload, is_instructor, is_student,
-                     getUploadsForCourse)
+                     getUploadsForCourse, decodeQR)
 import secrets
 from django.utils.dateparse import parse_time
 
@@ -166,16 +167,18 @@ def createCourse(request):
                   'endTime': end, **day_flags})
     return JsonResponse({'course': course.coursename, 'created': created})
 
-
 @csrf_exempt
 @require_POST
 def createLecture(request):
     """
-    Creates a Lecture for a course (POST, instructors only).
+    Create a Lecture for a course (POST, instructors only).
 
-    Reads the course name. Returns 401 unless user is an instructor, and 
-    400 if the course does not exist. The lecture is assigned a date and 
-    gets a random QR identifier.
+    Reads `choice` (an existing course name) and the optional `qrdata`. If
+    qrdata is given it becomes the lecture's QR identifier; otherwise a
+    random 16-character letters-and-digits identifier is generated. Returns
+    401 unless the user is an instructor, and 400 if the course does not
+    exist. Identifiers are unique, so posting an identifier that already
+    exists returns the existing lecture instead of crashing.
     """
     if not is_instructor(request.user):
         return unauthorized()
@@ -185,22 +188,33 @@ def createLecture(request):
     if course is None:
         return HttpResponseBadRequest('No such course')
 
-    lecture = Lecture.objects.create(
-        courseID=course,
-        lectureDate=datetime.now(CDT).date(),
-        QRidentifier=secrets.token_hex(6))
-    return JsonResponse({'course': course.coursename,
-                         'qr_identifier': lecture.QRidentifier})
+    identifier = request.POST.get('qrdata', '')
+    if not identifier:
+        chars = string.ascii_letters + string.digits
+        identifier = ''.join(secrets.choice(chars) for _ in range(16))
+
+    lecture, created = Lecture.objects.get_or_create(
+        QRidentifier=identifier,
+        defaults={'courseID': course,
+                  'lectureDate': datetime.now(CDT).date()})
+    return JsonResponse({'course': lecture.courseID.coursename,
+                         'qr_identifier': lecture.QRidentifier,
+                         'created': created})
 
 
 @csrf_exempt
 @require_POST
 def createQRCodeUpload(request):
     """
-    Saves an uploaded QR-code (POST, students only).
+    Save and validate an uploaded QR-code image (POST, students only).
 
-    Reads the uploaded image. Returns 401 if user is not a student, and 400 
-    if no file was sent.
+    Reads the file field `imageUpload` and decodes it with decodeQR. If the
+    decoded text matches a Lecture's QR identifier, the upload is stored
+    linked to that lecture and the response is 200. If no QR code is found,
+    or no lecture matches, the upload is still stored with no lecture link
+    (for auditing) and the response is 400 {"error": "Invalid QR code"}.
+    Returns 401 unless the user is a student. The student comes from the
+    logged-in user and the timestamp is set by the model.
     """
     if not is_student(request.user):
         return unauthorized()
@@ -210,9 +224,15 @@ def createQRCodeUpload(request):
         return HttpResponseBadRequest('Missing imageUpload file')
 
     student = StudentProfile.objects.get(userID=request.user)
-    QRCodeUpload.objects.create(studentID=student, QRcodeImage=image)
-    return JsonResponse({'status': 'ok'})
+    text = decodeQR(image)
+    lecture = Lecture.objects.filter(QRidentifier=text).first() if text else None
 
+    QRCodeUpload.objects.create(
+        studentID=student, QRidentifier=lecture, QRcodeImage=image)
+
+    if lecture is None:
+        return JsonResponse({"error": "Invalid QR code"}, status=400)
+    return JsonResponse({"status": "ok"}, status=200)
 
 @require_GET
 def dumpUploads(request):
